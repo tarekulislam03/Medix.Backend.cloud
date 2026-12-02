@@ -1,5 +1,6 @@
 import bwipjs from "bwip-js";
 import crypto from "crypto";
+import mongoose from "mongoose";
 import Inventory from "../models/productModel.js";
 import { extractWithCascade } from "../../../core/services/llmService.js";
 import { safeParseJSON } from "../../../core/services/jsonParser.js";
@@ -184,25 +185,179 @@ const createProduct = async (req, res) => {
 };
 
 
-// Get all Products
+// Get all Products (supports optional chunked pagination via page/limit + filter/search)
 const getProducts = async (req, res) => {
     try {
+        const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
 
-        const product = await Inventory.find({ storeId: req.storeId });
+        if (!hasPagination) {
+            const product = await Inventory.find({ storeId: req.storeId });
 
-        if (!product) {
-            return res.status(400).json({
-                message: "No  products found"
-            })
+            if (!product) {
+                return res.status(400).json({
+                    message: "No  products found"
+                })
+            }
+
+            return res.status(200).json({
+                message: "Products fetched successfully!",
+                count: `Total Products - ${product.length}`,
+                data: product
+            });
         }
+
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
+        const filter = (req.query.filter || "all").trim();
+        const search = (req.query.search || "").trim();
+
+        const now = new Date();
+        const threeMonthsAgo = new Date(now);
+        threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
+        const threeMonthsAhead = new Date(now);
+        threeMonthsAhead.setMonth(threeMonthsAhead.getMonth() + 3);
+
+        const query = { storeId: req.storeId };
+
+        if (filter === "dead_stock") {
+            query.quantity = { $gt: 0 };
+            query.createdAt = { $lt: threeMonthsAgo };
+        } else if (filter === "expiring_soon") {
+            query.returned_to_supplier = { $ne: true };
+            query.expiry_date = { $gte: now, $lte: threeMonthsAhead };
+        } else if (filter === "expired") {
+            query.returned_to_supplier = { $ne: true };
+            query.expiry_date = { $lt: now };
+        } else if (filter === "low_stock") {
+            query.quantity = { $gt: 0 };
+            query.$expr = { $lte: ["$quantity", { $ifNull: ["$alert_threshold", 2] }] };
+        }
+
+        if (search) {
+            const escaped = escapeRegExp(search);
+            query.$or = [
+                { medicine_name: { $regex: escaped, $options: "i" } },
+                { supplier_name: { $regex: escaped, $options: "i" } }
+            ];
+        }
+
+        const storeMatchId = mongoose.Types.ObjectId.isValid(req.storeId)
+            ? new mongoose.Types.ObjectId(req.storeId)
+            : req.storeId;
+
+        const [products, total, statsAgg] = await Promise.all([
+            Inventory.find(query)
+                .sort({ createdAt: -1, _id: -1 })
+                .skip((page - 1) * limit)
+                .limit(limit)
+                .lean(),
+            Inventory.countDocuments(query),
+            Inventory.aggregate([
+                { $match: { storeId: storeMatchId } },
+                {
+                    $group: {
+                        _id: null,
+                        totalProducts: { $sum: 1 },
+                        deadStockCount: {
+                            $sum: {
+                                $cond: [
+                                    {
+                                        $and: [
+                                            { $gt: [{ $ifNull: ["$quantity", 0] }, 0] },
+                                            { $ne: ["$createdAt", null] },
+                                            { $lt: ["$createdAt", threeMonthsAgo] }
+                                        ]
+                                    },
+                                    1,
+                                    0
+                                ]
+                            }
+                        },
+                        lowStockCount: {
+                            $sum: {
+                                $cond: [
+                                    {
+                                        $and: [
+                                            { $gt: [{ $ifNull: ["$quantity", 0] }, 0] },
+                                            { $lte: [{ $ifNull: ["$quantity", 0] }, { $ifNull: ["$alert_threshold", 2] }] }
+                                        ]
+                                    },
+                                    1,
+                                    0
+                                ]
+                            }
+                        },
+                        expiringSoonCount: {
+                            $sum: {
+                                $cond: [
+                                    {
+                                        $and: [
+                                            { $ne: ["$returned_to_supplier", true] },
+                                            { $ne: ["$expiry_date", null] },
+                                            { $gte: ["$expiry_date", now] },
+                                            { $lte: ["$expiry_date", threeMonthsAhead] }
+                                        ]
+                                    },
+                                    1,
+                                    0
+                                ]
+                            }
+                        },
+                        expiredCount: {
+                            $sum: {
+                                $cond: [
+                                    {
+                                        $and: [
+                                            { $ne: ["$returned_to_supplier", true] },
+                                            { $ne: ["$expiry_date", null] },
+                                            { $lt: ["$expiry_date", now] }
+                                        ]
+                                    },
+                                    1,
+                                    0
+                                ]
+                            }
+                        },
+                        totalInventoryValue: {
+                            $sum: {
+                                $multiply: [
+                                    { $ifNull: ["$mrp", 0] },
+                                    { $ifNull: ["$quantity", 0] }
+                                ]
+                            }
+                        },
+                        totalLossSaved: {
+                            $sum: { $ifNull: ["$loss_saved_amount", 0] }
+                        }
+                    }
+                }
+            ])
+        ]);
+
+        const rawStats = statsAgg[0] || {};
+        const stats = {
+            totalProducts: rawStats.totalProducts || 0,
+            deadStockCount: rawStats.deadStockCount || 0,
+            lowStockCount: rawStats.lowStockCount || 0,
+            expiringSoonCount: rawStats.expiringSoonCount || 0,
+            expiredCount: rawStats.expiredCount || 0,
+            totalInventoryValue: rawStats.totalInventoryValue || 0,
+            totalLossSaved: rawStats.totalLossSaved || 0,
+        };
 
         res.status(200).json({
             message: "Products fetched successfully!",
-            count: `Total Products - ${product.length}`,
-            data: product
-        })
-
-
+            count: `Total Products - ${total}`,
+            data: products,
+            pagination: {
+                page,
+                limit,
+                total,
+                totalPages: Math.ceil(total / limit),
+                hasMore: page * limit < total
+            },
+            stats
+        });
     } catch (error) {
         res.status(500).json({
             message: "Internal Server Error"
